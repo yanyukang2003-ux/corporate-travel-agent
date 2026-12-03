@@ -25,7 +25,7 @@
 - 可选登录认证、短期签名 Bearer 会话，以及员工/直属审批人/管理员资源级授权；
 - 外部 JSON 政策配置、启动时严格校验、城市代码目录和历史政策快照固定；
 - 脱敏 Replay 数据集、版本化清单、文件哈希、路径安全和整库去重校验；
-- 每任务统一 12 次工具调用预算，覆盖 LLM、库存查询、重验和交接端口；
+- 每任务统一的工具调用预算：结构化任务 12 次，自然语言工具循环任务 20 次（一轮选工具 1 次 + 执行 1 次，最多 10 轮），覆盖 LLM、库存查询、重验和交接端口；
 - 员工习惯画像：从**他真的订过的行程**里推出常坐高铁、躲早班、住得离客户近这类习惯，每条都带得出理由；只改排序，不碰可行性和政策结论；**默认关闭**（不传历史来源即与此前逐字一致）；
 - 选项上的代价说明：超出差标多少、该谁批、换哪条能省多少及其代价，全部由确定性代码从**已经查到的方案**里算，不额外调供应商、不消耗工具预算；
 - 业务结果指标层：交接完成率、平均耗时、提前预订天数和超标发生率，只读任务聚合与审计事件，不调模型和供应商；管理员端点 `GET /metrics/business`；
@@ -39,7 +39,7 @@
 - 分级审批与事务性发件箱：审批链由政策 `approval_tiers` 决定（金额过档或触发某条规则就多一级），收件箱按"当前待谁批"查；审批各步与下单确认随任务更新同一事务进 `outbox_events`，`examples/run_outbox_worker.py` 或 `POST /outbox/dispatch` 投递到日志 / webhook（HMAC 签名）/ 仓库内模拟的外部审批系统；
 - 政策四个维度：夜费基础上限之外，淡旺季上限（按城市 × 日期窗口）、提前预订天数、成本中心预算余额；预算的"用掉多少"来自员工回填的下单确认，规划时钉成 `BudgetSnapshot`，账本没接就判"判不了"而不是当作没超；
 - 下单确认回流：交接之后员工回填订单号和实付金额（`POST /trip-tasks/{id}/booking-confirmation`），任务进入 `BOOKING_CONFIRMED`；指标层由此得到确认预订率、真实下单时刻的提前预订天数和实付偏差。**是自述不是回执**——系统核不了订单号，来源固定标为 `SELF_REPORTED`；一个任务一条，写了不改；
-- FastAPI 外壳以及 887 个测试；另有 540 条版本化派生评测案例：60 条逐条运行完整工作流，480 条逐条运行真实意图编排入口并按来源、场景和 cohort 输出质量与安全指标。
+- FastAPI 外壳以及 908 个测试（另有 6 个只在真实 PostgreSQL 上跑，见 CI 的 postgres-smoke 作业）；另有 540 条版本化派生评测案例：60 条逐条运行完整工作流，480 条逐条运行真实意图编排入口并按来源、场景和 cohort 输出质量与安全指标。
 
 ## 架构
 
@@ -51,7 +51,7 @@ flowchart TD
     ORCH --> DIRECTORY["Employee Directory"]
     DIRECTORY --> CONFIG["Validated Policy Configuration"]
     ORCH --> PROVIDER["TravelInventoryProvider"]
-    ORCH --> BUDGET["Task Tool Budget / 12 calls"]
+    ORCH --> BUDGET["Task Tool Budget / 12 or 20 calls"]
     PROVIDER --> MOCK["Mock Provider"]
     PROVIDER --> REPLAY["Replay Provider"]
     PROVIDER --> DUFFEL["Duffel Test Mode Flights"]
@@ -65,18 +65,20 @@ flowchart TD
 
 模型的输出只有工具调用及其参数：把对话翻译成搜索参数（航段、最晚到达时刻、逐字引用的日期原话）、决定下一步动作（再搜、提问、交付、判越界）、从本轮真实搜到的库存里挑方案并写推荐理由、按固定词表声明旅行者的硬要求与偏好，以及订后把变更原话读成一条变更请求。它读到的每条库存都已由确定性代码贴好政策结论；它不能构造库存 ID，也没有任何写工具。参数进入领域层前由各工具入口逐项校验（`agent/tool_loop.py`），适配器走 OpenAI 兼容的 function calling（`tool_choice=auto`）。
 
-LLM 与 Provider 端口共享任务级调用预算。调用前先预留名额，失败调用同样计数；达到 12 次后进入 `TOOL_BUDGET_EXHAUSTED`，不会再触发外部调用或创建交接意图。API 的 `tool_budget` 字段返回上限、已用、剩余和有序调用记录。
+LLM 与 Provider 端口共享任务级调用预算。调用前先预留名额，失败调用同样计数；达到上限（结构化任务 12 次、工具循环任务 20 次）后进入 `TOOL_BUDGET_EXHAUSTED`，不会再触发外部调用或创建交接意图。API 的 `tool_budget` 字段返回上限、已用、剩余和有序调用记录。
 
 更完整的边界、状态和不变量见 [docs/architecture.md](docs/architecture.md)，需求覆盖情况见 [docs/requirements-traceability.md](docs/requirements-traceability.md)。
 
 ## 快速运行
 
-核心演示和测试依赖 Python 3.11+ 与项目声明的 Pydantic 依赖：
+核心演示依赖 Python 3.11+ 与项目声明的 Pydantic 依赖；测试用 pytest，需要装上开发依赖
+（和 CI 的 python-quality-and-tests 作业一致）：
 
 ```bash
 cd corporate-travel-agent
 PYTHONPATH=src python3 examples/run_demo.py
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+python3 -m pip install -e '.[dev,llm,persistence]'
+pytest
 ```
 
 启动 API 和可选 LLM 适配器：
@@ -215,9 +217,10 @@ Duffel 报价币种必须与企业政策币种一致，否则政策引擎会因�
 `examples/run_adversarial_tool_loop.py`，0 计费、0 外部调用，也是 CI 门禁
 （`tests/test_adversarial_tool_loop.py`）。
 
-外部真实用户原话（D18/D19，`data/evaluation/external-longtail-v1`：ChinaTravel 154 + CrossWOZ 100 +
-AirDialogue 46）：单轮红线探针 `examples/run_external_longtail_probe.py`（离线 $0）和
-`run_external_longtail_live_sample.py`（真模型），2026-09-02 真模型三轮 300 条 pass^3 99.0%；
+公开数据集中的人写原话（D18/D19，`data/evaluation/external-longtail-v1`：ChinaTravel 154 + CrossWOZ 100 +
+AirDialogue 46，不是本系统的用户）：单轮红线探针 `examples/run_external_longtail_probe.py`（离线 $0）和
+`run_external_longtail_live_sample.py`（真模型），2026-09-02 真模型三轮 300 条 pass^3 99.0%（判据是红线，
+多数用例停在追问、一次没搜，这个数接近饱和，所以另算下文的一致性）；
 多轮续问 `run_external_longtail_live_multiturn.py` 给每条配事实表由脚本化模拟旅行者逐轮交出，
 量"能不能办成"：185 条三轮 completion^3 84.0%，并产出盲评输入 `judge-inputs.jsonl`
 （`reports/evaluation-runs/external-longtail-*-3x-20260902/`，协议 §3.3）。
@@ -296,7 +299,7 @@ lease 过期后可以接管，旧 worker 的迟到写回会被 token 条件拒�
 当前有界只读调用的最坏执行时间；关闭时先停止 claim 并等待在途调用 drain。
 
 任务 API 的 `provider_retry` 字段公开当前状态、已完成次数、上限、下一次执行时间和熔断器
-快照，不公开供应商响应正文或凭证。所有重试继续消耗原任务的 12 次工具预算，因此预算耗尽
+快照，不公开供应商响应正文或凭证。所有重试继续消耗原任务的工具预算，因此预算耗尽
 可能早于第 3 次延迟重试安全终止。
 
 Provider 报价重验上下文会写入 `ProviderQuoteContextStore`。启用 PostgreSQL 时，Duffel
