@@ -38,7 +38,7 @@ packages = ["src/corporate_travel_agent"]
 "src/corporate_travel_agent/config/default_policy.json" = "corporate_travel_agent/config/default_policy.json"
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 addopts = "-q"
 
